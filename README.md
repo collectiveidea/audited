@@ -405,6 +405,47 @@ class User < ActiveRecord::Base
 end
 ```
 
+### Redacting filter_attributes
+
+Rails apps list sensitive attribute names in `config.filter_parameters` (see `config/initializers/filter_parameter_logging.rb`), and Active Record copies that list into `filter_attributes` to mask those values in `inspect` and, since Rails 7.0, in SQL logs. Audited does not use that list by default, so secret columns that are not encrypted with `encrypts` (password digests, Devise's `encrypted_password`, OTP secrets, API token digests) are stored in the audits table in full unless you add them to `redacted` or `except`.
+
+To redact every attribute that `filter_attributes` matches, put the following in an initializer file (`config/initializers/audited.rb`). It is disabled by default so that existing audit logs do not change on upgrade, and enabling it is recommended:
+
+```ruby
+Audited.redact_filter_attributes = true
+```
+
+Matching attributes are handled like `redacted` attributes: the change is still audited, so you can see who changed a password and when, but the values are stored as `[REDACTED]`, or as the model's `redaction_value`.
+
+```ruby
+class User < ActiveRecord::Base
+  audited
+  has_secure_password
+end
+
+user.update!(password: "new password")
+user.audits.last.audited_changes # => {"password_digest"=>["[REDACTED]", "[REDACTED]"]}
+```
+
+A model can opt out of the global setting, or opt in while it is disabled:
+
+```ruby
+class User < ActiveRecord::Base
+  audited redact_filter_attributes: false
+end
+```
+
+Things to know:
+
+* It requires Rails 6.0 or later. On older versions the setting has no effect.
+* Attribute names are matched by `ActiveSupport::ParameterFilter`, as Active Record does for `inspect`. Strings and symbols match any attribute name that contains them, ignoring case, so `:passw` matches both `password_digest` and `reset_password_sent_at`, and regexps match as written. As in `inspect`, only attribute names are checked: dotted keys and keys inside Hash values (json, jsonb and serialized columns) are not.
+* Proc filters are ignored, because they rewrite values instead of naming attributes. List the attributes they cover in `redacted`.
+* A model that sets its own `self.filter_attributes` is checked against that list instead of the global one.
+* The list that Rails generates for new apps includes `:email` since Rails 7.2, so email values are redacted too. If you need them in a model's audits, opt that model out and list its secrets in `redacted`.
+* `nil` values are kept, as in `inspect`, so audits still show when a secret was set or cleared.
+* Encrypted attributes are still logged as `[FILTERED]`.
+* `revisions`, `revision`, `revision_at`, `Audit#revision` and `Audit#undo` leave filtered attributes untouched instead of writing the redaction value into them. A revision keeps the value of the record it is built from (none when `Audit#revision` rebuilds a destroyed record), undoing an update does not change them, and undoing a destroy recreates the record without them. This follows the current configuration, so it also applies to audits written before the setting was enabled. Attributes listed in `redacted` still get the redaction value.
+
 ### Custom `Audit` model
 
 If you want to extend or modify the audit model, create a new class that

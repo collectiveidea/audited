@@ -1,6 +1,12 @@
 require "spec_helper"
 
 describe Audited do
+  describe ".redact_filter_attributes" do
+    it "is disabled by default" do
+      expect(Audited.redact_filter_attributes).to eq(false)
+    end
+  end
+
   describe "#store" do
     describe "maintains state of store" do
       let(:current_user) { Models::ActiveRecord::User.new(name: 'Some User', username: 'some_username') }

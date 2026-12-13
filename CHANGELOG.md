@@ -1,5 +1,16 @@
 # Audited ChangeLog
 
+### Unreleased
+
+- Add `Audited.redact_filter_attributes` and the `redact_filter_attributes` option to redact the
+  attributes that match Active Record's `filter_attributes` (Rails 6.0+), such as password digests,
+  tokens and OTP secrets. Revisions and `Audit#undo` leave those attributes untouched. Disabled by
+  default; enabling it is recommended. - @estevecastells
+  [779](https://github.com/collectiveidea/audited/pull/779)
+- Keep the redaction value for redacted enum attributes in create and destroy audits, which
+  stored `nil` before. - @estevecastells
+  [779](https://github.com/collectiveidea/audited/pull/779)
+
 ### 5.8.0 (2024-11-08)
 - Allow calling audited multiple times - @mohammednasser-32
   [734](https://github.com/collectiveidea/audited/pull/734)  

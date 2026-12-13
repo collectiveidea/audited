@@ -3,7 +3,8 @@ require "spec_helper"
 # not testing proxy_respond_to? hack / 2 methods / deprecation of `version`
 # also, an additional 6 around `after_touch` for Versions before 6.
 # Increased to 17/10 to get to green CI as a new baseline, August 2024.
-uncovered = (ActiveRecord::VERSION::MAJOR < 6) ? 17 : 10
+# Plus 8 before Rails 6 for redact_filter_attributes, which needs filter_attributes.
+uncovered = (ActiveRecord::VERSION::MAJOR < 6) ? 25 : 10
 SingleCov.covered! uncovered: uncovered
 
 class ConditionalPrivateCompany < ::ActiveRecord::Base
@@ -240,6 +241,16 @@ describe Audited::Auditor do
       expect(user.audits.last.audited_changes).not_to have_key("ssn")
     end
 
+    it "should keep the redaction value for redacted enum columns" do
+      redacted = Audited::Auditor::AuditedInstanceMethods::REDACTED
+      user = Models::ActiveRecord::UserRedactedStatus.create!(status: :reliable)
+      expect(user.audits.last.audited_changes["status"]).to eq(redacted)
+      user.update!(status: :banned)
+      expect(user.audits.last.audited_changes["status"]).to eq([redacted, redacted])
+      user.destroy!
+      expect(user.audits.last.audited_changes["status"]).to eq(redacted)
+    end
+
     it "should redact columns in 'redacted' column with custom option" do
       user = Models::ActiveRecord::UserRedactedPasswordCustomRedaction.create(password: "password")
       user.save!
@@ -304,6 +315,172 @@ describe Audited::Auditor do
           user.save!
           expect(user.audits.last.audited_changes).to eq({"name" => [nil, "new name"]})
         end
+      end
+    end
+  end
+
+  describe "redact_filter_attributes" do
+    let(:redacted) { Audited::Auditor::AuditedInstanceMethods::REDACTED }
+    let(:filter_attributes) { [:passw, :secret, :token, :_key, :crypt, :salt, :certificate, :otp, :ssn] }
+
+    if ::ActiveRecord::VERSION::MAJOR >= 6
+      around do |example|
+        previous_filter_attributes = ::ActiveRecord::Base.filter_attributes
+        previous_setting = Audited.redact_filter_attributes
+        begin
+          ::ActiveRecord::Base.filter_attributes = filter_attributes
+          Audited.redact_filter_attributes = true
+          example.run
+        ensure
+          ::ActiveRecord::Base.filter_attributes = previous_filter_attributes
+          Audited.redact_filter_attributes = previous_setting
+        end
+      end
+
+      it "should store filter_attributes values when the option is disabled" do
+        Audited.redact_filter_attributes = false
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann", password: "secret")
+        expect(user.audits.last.audited_changes["password"]).to eq("secret")
+      end
+
+      it "should redact filter_attributes on create" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann", password: "secret", ssn: 123456789)
+        changes = user.audits.last.audited_changes
+        expect(changes["password"]).to eq(redacted)
+        expect(changes["ssn"]).to eq(redacted)
+        expect(changes["name"]).to eq("Ann")
+        expect(changes["username"]).to be_nil
+      end
+
+      it "should record the change but redact both values on update" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann", password: "secret")
+        user.update!(name: "Bob", password: "new secret")
+        expect(user.audits.last.audited_changes).to eq("name" => ["Ann", "Bob"], "password" => [redacted, redacted])
+      end
+
+      it "should audit an update that only changes a filtered attribute" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann", password: "secret")
+        expect { user.update!(password: "rotated") }.to change(user.audits, :count).by(1)
+        expect(user.audits.last.audited_changes).to eq("password" => [redacted, redacted])
+      end
+
+      it "should redact filter_attributes on destroy" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann", password: "secret", ssn: 123456789)
+        user.destroy!
+        audit = user.audits.last
+        expect(audit.action).to eq("destroy")
+        expect(audit.audited_changes).to include("name" => "Ann", "password" => redacted, "ssn" => redacted)
+      end
+
+      it "should keep nil values, as Active Record's inspect does" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann")
+        expect(user.audits.last.audited_changes).to include("password" => nil, "ssn" => nil)
+        user.update!(ssn: 123456789)
+        expect(user.audits.last.audited_changes).to eq("ssn" => [nil, redacted])
+        user.update!(ssn: nil)
+        expect(user.audits.last.audited_changes).to eq("ssn" => [redacted, nil])
+      end
+
+      it "should redact enum attributes without losing the redaction value" do
+        ::ActiveRecord::Base.filter_attributes = [:status]
+        user = create_user(status: :reliable)
+        expect(user.audits.last.audited_changes["status"]).to eq(redacted)
+        user.update!(status: :banned)
+        expect(user.audits.last.audited_changes["status"]).to eq([redacted, redacted])
+      end
+
+      it "should use the model's own filter_attributes, matched like ActiveSupport::ParameterFilter" do
+        user = Models::ActiveRecord::UserWithOwnFilterAttributes.create!(name: "Ann", username: "ann", password: "secret", favourite_device: "Phone")
+        changes = user.audits.last.audited_changes
+        expect(changes["username"]).to eq(redacted)
+        expect(changes["favourite_device"]).to eq(redacted)
+        expect(changes["name"]).to eq("Ann")
+        expect(changes["password"]).to eq("secret")
+      end
+
+      it "should ignore proc filters, which rewrite values instead of naming attributes" do
+        user = nil
+        expect {
+          user = Models::ActiveRecord::UserWithProcFilterAttributes.create!(username: "sk_live", activated: true, password: "secret")
+        }.not_to raise_error
+        changes = user.audits.last.audited_changes
+        expect(changes["username"]).to eq("sk_live")
+        expect(changes["activated"]).to eq(true)
+        expect(changes["password"]).to eq(redacted)
+      end
+
+      it "should match attribute names only, as inspect does" do
+        ::ActiveRecord::Base.filter_attributes = ["username.secret", /\Aactivated\z/]
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(activated: true, username: "ann")
+        changes = user.audits.last.audited_changes
+        expect(changes["activated"]).to eq(redacted)
+        expect(changes["username"]).to eq("ann")
+      end
+
+      it "should use the model's redaction_value" do
+        user = Models::ActiveRecord::UserRedactedPasswordCustomRedaction.create!(password: "secret", ssn: 123456789)
+        expect(user.audits.last.audited_changes["ssn"]).to eq(["My", "Custom", "Value", 7])
+      end
+
+      it "should let a model opt out of the global setting" do
+        user = Models::ActiveRecord::UserOptedOutOfFilterAttributes.create!(password: "secret")
+        expect(user.audits.last.audited_changes["password"]).to eq("secret")
+      end
+
+      it "should let a model opt in when the global setting is disabled" do
+        Audited.redact_filter_attributes = false
+        user = Models::ActiveRecord::UserOptedIntoFilterAttributes.create!(password: "secret")
+        expect(user.audits.last.audited_changes["password"]).to eq(redacted)
+      end
+
+      if ::ActiveRecord::VERSION::MAJOR >= 7
+        it "should not change how encrypted attributes are filtered" do
+          audited_passwords = lambda do
+            user = Models::ActiveRecord::UserWithEncryptedPassword.create!(password: "secret")
+            user.update!(password: "new secret")
+            user.audits.map { |audit| audit.audited_changes["password"] }
+          end
+
+          enabled = audited_passwords.call
+          Audited.redact_filter_attributes = false
+          expect(enabled).to eq(audited_passwords.call)
+          expect(enabled.flatten).not_to include("secret", "new secret")
+        end
+      end
+
+      it "should leave filtered attributes untouched in revisions" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann", password: "secret", ssn: 123456789)
+        user.update!(name: "Bob", password: "new secret")
+
+        expect(user.revisions.map(&:name)).to eq(["Ann", "Bob"])
+        expect(user.revisions.map(&:password)).to eq(["new secret", "new secret"])
+        expect(user.revision(1).name).to eq("Ann")
+        expect(user.revision(1).password).to eq("new secret")
+        expect(user.revision_at(1.minute.from_now).ssn).to eq(123456789)
+        expect(user.audits.first.revision.password).to eq("new secret")
+      end
+
+      it "should not write the redaction value when undoing an update" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Ann", password: "secret")
+        user.update!(name: "Bob", password: "new secret")
+        user.audits.last.undo
+        user.reload
+        expect(user.name).to eq("Ann")
+        expect(user.password).to eq("new secret")
+      end
+
+      it "should not write the redaction value when undoing a destroy" do
+        user = Models::ActiveRecord::UserWithFilterAttributes.create!(name: "Undone destroy", password: "secret", ssn: 123456789)
+        user.destroy!
+        user.audits.last.undo
+        restored = Models::ActiveRecord::UserWithFilterAttributes.find_by!(name: "Undone destroy")
+        expect(restored.password).to be_nil
+        expect(restored.ssn).to be_nil
+      end
+    else
+      it "should not redact anything when Active Record has no filter_attributes" do
+        user = Models::ActiveRecord::UserOptedIntoFilterAttributes.create!(password: "secret")
+        expect(user.audits.last.audited_changes["password"]).to eq("secret")
       end
     end
   end

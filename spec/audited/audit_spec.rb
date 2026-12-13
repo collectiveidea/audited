@@ -16,6 +16,10 @@ class TempModel2 < ::ActiveRecord::Base
   self.table_name = :companies
 end
 
+class UnauditedUser < ::ActiveRecord::Base
+  self.table_name = :users
+end
+
 class Models::ActiveRecord::CustomUser < ::ActiveRecord::Base
 end
 
@@ -202,6 +206,11 @@ describe Audited::Audit do
     it "ignores unassignable attributes" do
       assigned = Audited::Audit.assign_revision_attributes(user, oops: "Bar")
       expect(assigned.name).to eq "Testing"
+    end
+
+    it "assigns attributes of models that are no longer audited" do
+      assigned = Audited::Audit.assign_revision_attributes(UnauditedUser.new, name: "Bar")
+      expect(assigned.name).to eq "Bar"
     end
   end
 

@@ -47,6 +47,16 @@ module Audited
       #       audited redacted: :password, redaction_value: SecureRandom.uuid
       #     end
       #
+      # * +redact_filter_attributes+ - Redact the attributes that match the
+      #   model's +filter_attributes+ (Rails 6.0+), the list Active Record uses
+      #   to mask values in +inspect+, the same way as +redacted+ attributes.
+      #   Revisions and Audit#undo leave these attributes untouched.
+      #   Defaults to <tt>Audited.redact_filter_attributes</tt> (false).
+      #
+      #     class User < ActiveRecord::Base
+      #       audited redact_filter_attributes: true
+      #     end
+      #
       # * +if+ - Only audit the model when the given function returns true
       # * +unless+ - Only audit the model when the given function returns false
       #
@@ -189,9 +199,10 @@ module Audited
       # List of attributes that are audited.
       def audited_attributes
         audited_attributes = attributes.except(*self.class.non_audited_columns)
+        audited_attributes = normalize_enum_changes(audited_attributes)
         audited_attributes = redact_values(audited_attributes)
-        audited_attributes = filter_encrypted_attrs(audited_attributes)
-        normalize_enum_changes(audited_attributes)
+        audited_attributes = redact_filter_attributes(audited_attributes)
+        filter_encrypted_attrs(audited_attributes)
       end
 
       # Returns a list combined of record audits and associated audits.
@@ -275,6 +286,7 @@ module Audited
         end
 
         filtered_changes = redact_values(filtered_changes)
+        filtered_changes = redact_filter_attributes(filtered_changes, pairs: true)
         filtered_changes = filter_encrypted_attrs(filtered_changes)
         filtered_changes.to_hash
       end
@@ -303,6 +315,20 @@ module Audited
           attrs: Array(audited_options[:redacted]).map(&:to_s),
           placeholder: audited_options[:redaction_value] || REDACTED
         )
+      end
+
+      # Replaces the values of the model's redacted_filter_attributes. +pairs+ is
+      # true for update changes, which hold [old, new] values. As in #inspect,
+      # nil values are kept.
+      def redact_filter_attributes(filtered_changes, pairs: false)
+        placeholder = audited_options[:redaction_value] || REDACTED
+        redact = lambda { |value| value.nil? ? value : placeholder }
+
+        self.class.redacted_filter_attributes(filtered_changes.keys).each do |attr|
+          value = filtered_changes[attr]
+          filtered_changes[attr] = pairs ? value.map(&redact) : redact.call(value)
+        end
+        filtered_changes
       end
 
       def filter_encrypted_attrs(filtered_changes)
@@ -523,7 +549,26 @@ module Audited
         [primary_key, inheritance_column] | Audited.ignored_attributes
       end
 
+      # Returns the names in +attribute_names+ whose values are redacted because
+      # they match filter_attributes (see the +redact_filter_attributes+ option).
+      # Names are matched the way #inspect matches them; proc filters are
+      # skipped because they rewrite values rather than name attributes.
+      # Revisions and Audit#undo leave these attributes untouched.
+      def redacted_filter_attributes(attribute_names)
+        return [] unless redact_filter_attributes?
+
+        mask = Object.new
+        filter = ActiveSupport::ParameterFilter.new(filter_attributes.reject { |f| f.is_a?(Proc) }, mask: mask)
+        attribute_names.select { |name| filter.filter_param(name.to_s, nil).equal?(mask) }
+      end
+
       protected
+
+      def redact_filter_attributes?
+        enabled = audited_options[:redact_filter_attributes]
+        enabled = Audited.redact_filter_attributes if enabled.nil?
+        enabled && respond_to?(:filter_attributes)
+      end
 
       def normalize_audited_options
         audited_options[:on] = Array.wrap(audited_options[:on])
