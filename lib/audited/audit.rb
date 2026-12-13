@@ -101,10 +101,11 @@ module Audited
         auditable.destroy!
       when "destroy"
         # creates a new record with the destroyed record attributes
-        auditable_type.constantize.create!(audited_changes)
+        klass = auditable_type.constantize
+        klass.create!(self.class.restorable_attributes(klass, audited_changes))
       when "update"
         # changes back attributes
-        auditable.update!(audited_changes.transform_values(&:first))
+        auditable.update!(self.class.restorable_attributes(auditable.class, audited_changes).transform_values(&:first))
       else
         raise StandardError, "invalid action given #{action}"
       end
@@ -155,7 +156,7 @@ module Audited
 
     # @private
     def self.assign_revision_attributes(record, attributes)
-      attributes.each do |attr, val|
+      restorable_attributes(record.class, attributes).each do |attr, val|
         record = record.dup if record.frozen?
 
         if record.respond_to?("#{attr}=")
@@ -165,6 +166,15 @@ module Audited
         end
       end
       record
+    end
+
+    # @private
+    # Leaves out the attributes that redact_filter_attributes redacts, so that
+    # revisions and #undo never write the redaction value into a record.
+    def self.restorable_attributes(klass, attributes)
+      return attributes unless klass.respond_to?(:redacted_filter_attributes)
+
+      attributes.except(*klass.redacted_filter_attributes(attributes.keys))
     end
 
     # use created_at as timestamp cache key

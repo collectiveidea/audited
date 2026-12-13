@@ -57,6 +57,47 @@ module Models
       audited redacted: :password, redaction_value: ["My", "Custom", "Value", 7]
     end
 
+    class UserRedactedStatus < ::ActiveRecord::Base
+      self.table_name = :users
+      audited redacted: :status
+
+      if ::ActiveRecord.version >= Gem::Version.new("7.2")
+        enum :status, {active: 0, reliable: 1, banned: 2}
+      else
+        enum status: {active: 0, reliable: 1, banned: 2}
+      end
+    end
+
+    class UserWithFilterAttributes < ::ActiveRecord::Base
+      self.table_name = :users
+      audited
+    end
+
+    class UserOptedIntoFilterAttributes < ::ActiveRecord::Base
+      self.table_name = :users
+      audited redact_filter_attributes: true
+    end
+
+    class UserOptedOutOfFilterAttributes < ::ActiveRecord::Base
+      self.table_name = :users
+      audited redact_filter_attributes: false
+    end
+
+    if ::ActiveRecord::VERSION::MAJOR >= 6
+      class UserWithOwnFilterAttributes < ::ActiveRecord::Base
+        self.table_name = :users
+        self.filter_attributes = ["USERN", /\Afavourite_/]
+        audited
+      end
+
+      class UserWithProcFilterAttributes < ::ActiveRecord::Base
+        self.table_name = :users
+        # Works for #inspect, which only passes strings, but fails on other values.
+        self.filter_attributes = [->(_key, value) { value.replace("[FILTERED]") if value.start_with?("sk_") }, "passw"]
+        audited
+      end
+    end
+
     if ::ActiveRecord::VERSION::MAJOR >= 7
       class UserWithEncryptedPassword < ::ActiveRecord::Base
         self.table_name = :users

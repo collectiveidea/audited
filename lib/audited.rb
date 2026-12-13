@@ -15,6 +15,7 @@ module Audited
       :ignored_attributes,
       :ignored_default_callbacks,
       :max_audits,
+      :redact_filter_attributes,
       :store_synthesized_enums
     attr_writer :audit_class
 
@@ -45,6 +46,7 @@ module Audited
   @current_user_method = :current_user
   @auditing_enabled = true
   @store_synthesized_enums = false
+  @redact_filter_attributes = false
 end
 
 require "audited/auditor"
