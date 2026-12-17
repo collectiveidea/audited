@@ -713,6 +713,16 @@ describe Audited::Auditor do
       end
     end
 
+    it "should refresh preloaded audits after compaction without losing a pending audit" do
+      user = Models::ActiveRecord::User.preload(:audits).find(create_versions(3).id)
+      pending = user.audits.build(action: "update", audited_changes: {"name" => ["Foobar 3", "Pending"]})
+
+      user.combine_audits(user.audits.limit(2))
+
+      expect(user.audits.select(&:persisted?).map(&:version)).to eq([2, 3])
+      expect(user.audits.detect(&:new_record?)).to equal(pending)
+    end
+
     it "should add comment line for combined audit" do
       stub_global_max_audits(2) do
         user = Models::ActiveRecord::User.create!(name: "Foobar 1")
@@ -918,17 +928,91 @@ describe Audited::Auditor do
     end
   end
 
-  describe "has_version" do
-    let(:user) { create_versions(2) }
-
-    it "should return true when a version exists" do
-      expect(user.has_version?(1)).to eq(true)
-      expect(user.has_version?(2)).to eq(true)
+  describe "preloaded audits" do
+    let(:user) { create_versions(3, username: "original") }
+    let(:preloaded_user) { Models::ActiveRecord::User.preload(:audits).find(user.id) }
+    let(:audit_time) { Time.utc(2024, 1, 2, 12) }
+    let(:dated_user) do
+      user.tap do |record|
+        record.audits.each do |audit|
+          audit.update_column(:created_at, audit_time + (audit.version - 2).days)
+        end
+      end
     end
 
-    it "should return false when a version does not exist" do
-      expect(user.has_version?(8)).to eq(false)
-      expect(user.has_version?(1337)).to eq(false)
+    it "reconstructs revisions from preloaded histories without querying their audits" do
+      ids = [dated_user.id, create_versions(3, username: "another").id]
+      users = Models::ActiveRecord::User.where(id: ids).preload(:audits).to_a
+      record = users.find { |user| user.id == dated_user.id }
+
+      audit_queries = []
+      record_query = lambda do |*args|
+        sql = args.last[:sql]
+        audit_queries << sql if sql.match?(/\bFROM\s+["`]?audits\b/i)
+      end
+
+      ActiveSupport::Notifications.subscribed(record_query, "sql.active_record") do
+        revisions = users.map { |user| user.revision(2) }
+        expect(revisions.map { |revision| [revision.username, revision.name] }).to match_array([
+          ["original", "Foobar 2"], ["another", "Foobar 2"]
+        ])
+        expect(record.revisions(2).map(&:name)).to eq(["Foobar 2", "Foobar 3"])
+        expect(record.revision(:previous).name).to eq("Foobar 2")
+        expect(record.revision_at(audit_time).name).to eq("Foobar 2")
+      end
+
+      expect(audit_queries).to be_empty
+    end
+
+    it "reconstructs recent and previous revisions in version order regardless of load order" do
+      record = Models::ActiveRecord::User.eager_load(:audits).order(Audited.audit_class.arel_table[:version].desc).find(user.id)
+      expect(record.audits.map(&:version)).to eq([3, 2, 1])
+
+      expect(record.revisions(2).map { |revision| [revision.name, revision.username] }).to eq([
+        ["Foobar 2", "original"], ["Foobar 3", "original"]
+      ])
+      expect(record.revision(:previous).audit_version).to eq(2)
+    end
+
+    it "includes audits at the time boundary" do
+      record = Models::ActiveRecord::User.preload(:audits).find(dated_user.id)
+
+      expect(record.revision_at(audit_time).name).to eq("Foobar 2")
+      expect(record.revision_at(audit_time - 2.days)).to be_nil
+      expect(record.revision_at(audit_time.to_date + 1).name).to eq("Foobar 2")
+    end
+
+    it "returns no numbered revision when the preloaded history is empty" do
+      user.audits.delete_all
+
+      expect(preloaded_user.revision(1)).to be_nil
+    end
+
+    it "ignores unsaved changes to the audit history" do
+      record = preloaded_user
+      time = Time.current + 1.day
+      record.audits.build(version: 4, created_at: time, action: "update", audited_changes: {"name" => ["Foobar 3", "Unsaved"]})
+
+      expect(record.revision(4)).to be_nil
+      expect(record.revisions.map(&:name)).to eq(["Foobar 1", "Foobar 2", "Foobar 3"])
+      expect(record.revision_at(time).name).to eq("Foobar 3")
+    end
+
+    context "with a partial audit cache" do
+      it "reconstructs revisions when only the version is loaded" do
+        user.association(:audits).target = user.audits.select(:id, :version).to_a
+
+        expect(user.revision(1).name).to eq("Foobar 1")
+        expect(user.revision(:previous).name).to eq("Foobar 2")
+        expect(user.revisions(2).map(&:name)).to eq(["Foobar 2", "Foobar 3"])
+      end
+
+      it "finds a revision by time when the timestamp is missing" do
+        record = dated_user
+        record.association(:audits).target = record.audits.select(:id, :version, :action, :audited_changes).to_a
+
+        expect(record.revision_at(audit_time).name).to eq("Foobar 2")
+      end
     end
   end
 
