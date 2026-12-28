@@ -301,7 +301,7 @@ class Company < ActiveRecord::Base
 end
 ```
 
-Now, when an audit is created for a user, that user's company is also saved alongside the audit. This makes it much easier (and faster) to access audits indirectly related to a company.
+Each audit can reference one associated record. Here, Audited calls `user.company` and stores the company's type and ID on the audit. For `:associated_with`, use a method that returns a single record, such as a `belongs_to` or `has_one` association. Collections like `company.users` are unsupported. If the method returns `nil`, the audit has no associated record.
 
 ```ruby
 company = Company.create!(name: "Collective Idea")
@@ -315,6 +315,8 @@ You can access records' own audits and associated audits in one go:
 ```ruby
 company.own_and_associated_audits
 ```
+
+Polymorphic associations work too. For example, a `Comment` with `belongs_to :commentable, polymorphic: true` can use `audited associated_with: :commentable`.
 
 ### Conditional auditing
 
